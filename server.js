@@ -1,91 +1,77 @@
-const express = require('express');
-const { ExpressPeerServer } = require('peer');
-const cors = require('cors');
+const http = require("node:http");
+const express = require("express");
+const cors = require("cors");
+const { ExpressPeerServer } = require("peer");
 
 const app = express();
-
-// CORS настройки - позволи на всички origins
-app.use(cors({
-  origin: '*',
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
-}));
-
-// За опции заявките
-app.options('*', cors());
-
-app.use(express.json());
-
-// Health check endpoint
-app.get('/', (req, res) => {
-  res.json({
-    status: 'online',
-    message: 'PeerJS Signaling Server is running',
-    timestamp: new Date().toISOString(),
-    endpoints: {
-      peerjs: '/peerjs',
-      stats: '/stats'
-    }
-  });
-});
-
-// Статистика
-app.get('/stats', (req, res) => {
-  res.json({
-    uptime: process.uptime(),
-    memory: process.memoryUsage(),
-    connections: peerServer?.connections?.size || 0,
-    timestamp: new Date().toISOString()
-  });
-});
-
-// Порт от Render или 3001 като fallback
-const PORT = process.env.PORT || 3001;
-
-// Създаване на HTTP сървър
-const server = app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 PeerJS signaling server is running on port ${PORT}`);
-  console.log(`📡 WebSocket endpoint: /peerjs`);
-  console.log(`🌐 CORS enabled for all origins`);
-});
-
-// PeerJS сървър конфигурация - ОПРОСТЕНА ВЕРСИЯ
+const server = http.createServer(app);
+const clients = new Map();
+const ringing = new Map();
 const peerServer = ExpressPeerServer(server, {
-  debug: true,
-  path: '/',
-  allow_discovery: true,
-  proxied: true
+  path: "/",
+  proxied: true,
+  allow_discovery: false,
 });
 
-// Използване на PeerJS middleware
-app.use('/peerjs', peerServer);
+app.use(cors());
+app.use("/peerjs", peerServer);
+app.get("/", (_req, res) => res.json({
+  status: "online",
+  message: "PeerJS Signaling Server is running",
+  timestamp: new Date().toISOString(),
+  endpoints: { peerjs: "/peerjs", stats: "/stats" },
+}));
+app.get("/stats", (_req, res) => {
+  res.set("Cache-Control", "no-store").json({
+    connections: clients.size,
+    ringing: ringing.size,
+    uptime: process.uptime(),
+    timestamp: new Date().toISOString(),
+  });
+});
 
-// Запазване на активните връзки
-peerServer.connections = new Map();
+function clearOffer(from, to, id) {
+  const offer = ringing.get(from);
+  if (offer && offer.to === to && offer.id === id) {
+    clearTimeout(offer.timer);
+    ringing.delete(from);
+  }
+}
 
-// Събития на PeerJS сървъра
-peerServer.on('connection', (client) => {
-  console.log(`🔌 Нов клиент свързан: ${client.getId()}`);
-  if (peerServer.connections) {
-    console.log(`📊 Общо клиенти: ${peerServer.connections.size}`);
+peerServer.on("connection", client => clients.set(client.getId(), client));
+peerServer.on("disconnect", client => {
+  const id = client.getId();
+  if (clients.get(id) !== client) return;
+  clients.delete(id);
+  for (const [from, offer] of ringing) {
+    if (from === id || offer.to === id) clearOffer(from, offer.to, offer.id);
   }
 });
 
-peerServer.on('disconnect', (client) => {
-  console.log(`🔌 Клиент прекъсна връзка: ${client.getId()}`);
-  if (peerServer.connections) {
-    console.log(`📊 Оставащи клиенти: ${peerServer.connections.size}`);
+// Observe the existing PeerJS protocol. One outgoing call per teacher client.
+// Never store SDP, ICE candidates, caller names or WebSocket URLs.
+peerServer.on("message", (client, { type, dst, payload }) => {
+  const from = client.getId();
+  if (!payload || !clients.has(dst) || clients.get(from) !== client) return;
+  if (type === "ANSWER" && payload.type === "media") {
+    clearOffer(dst, from, payload.connectionId);
+  } else if (type === "OFFER" && payload.type === "data" &&
+             payload.label === "magcommunity-call-end") {
+    const id = payload.metadata?.id;
+    clearOffer(from, dst, id);
+    clearOffer(dst, from, id);
+  } else if (type === "OFFER" && payload.type === "media") {
+    const id = payload.connectionId;
+    if (typeof id !== "string" || !id || id.length > 256) return;
+    clearTimeout(ringing.get(from)?.timer);
+    const timer = setTimeout(() => clearOffer(from, dst, id), 45000);
+    ringing.set(from, { to: dst, id, timer });
   }
 });
+peerServer.on("error", () => console.error("PeerJS signaling error"));
 
-peerServer.on('error', (error) => {
-  console.error('❌ PeerJS грешка:', error);
+const port = Number(process.env.PORT ?? 3001);
+server.listen(port, process.env.HOST || "0.0.0.0", () => {
+  console.log("PeerJS listening on port", server.address().port);
+  process.send?.({ port: server.address().port });
 });
-
-// За дебъг - принтирай всички заявки
-app.use((req, res, next) => {
-  console.log(`${new Date().toISOString()} - ${req.method} ${req.url}`);
-  next();
-});
-
-console.log('✅ Server configuration complete');
